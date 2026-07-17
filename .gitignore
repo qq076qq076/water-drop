@@ -1,0 +1,68 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies
+node_modules
+
+# Build outputs
+dist
+dist-ssr
+build
+
+# Coverage and test reports
+coverage
+reports
+lcov-report
+playwright-report
+test-results
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# OS generated files
+Thumbs.db
+
+# Temporary files
+.tmp
+temp
+*.tmp
+*.temp
+
+# Cache directories
+.cache
+.parcel-cache
+.next
+.nuxt
+
+# Vite specific
+.vite-inspect/*
+
+# CI/CD artifacts
+.scannerwork
+
+# Binaries and tools
+bin/
+
+# Gitleaks
+.gitleaks*
+
+# Environment variables
+.env
+
+## Python
+*.pyc
+venv/*
