@@ -32,6 +32,7 @@ export class SurfaceLiquidGrid {
   readonly wetDepth: number;
   private readonly deltas: Float32Array;
   private readonly visitMarks: Uint32Array;
+  private readonly hydrostaticMarks: Uint8Array;
   private readonly queue: Int32Array;
   private readonly connectedCells: number[] = [];
   private readonly levelingRate: number;
@@ -49,6 +50,7 @@ export class SurfaceLiquidGrid {
     this.cells = new Float32Array(cellCount);
     this.deltas = new Float32Array(cellCount);
     this.visitMarks = new Uint32Array(cellCount);
+    this.hydrostaticMarks = new Uint8Array(cellCount);
     this.queue = new Int32Array(cellCount);
   }
 
@@ -84,9 +86,10 @@ export class SurfaceLiquidGrid {
     const connected = this.getConnectedCells(center.x, center.z);
     this.storedVolume += volume;
     if (connected.length > 0) {
-      const total = connected.reduce((sum, index) => sum + this.cells[index], volume);
-      const shared = total / connected.length;
-      for (const index of connected) this.cells[index] = shared;
+      // 只平均加入的新水量，保留傾角重力已建立的深度梯度。
+      // 若把整片水域重新設為等深，傾斜容器的自由液面會被錯誤拉回與底板平行。
+      const sharedDeposit = volume / connected.length;
+      for (const index of connected) this.cells[index] += sharedDeposit;
       return;
     }
 
@@ -109,22 +112,60 @@ export class SurfaceLiquidGrid {
     for (const index of targets) this.cells[index] += shared;
   }
 
-  step(deltaTime: number, downhill: THREE.Vector2) {
+  step(deltaTime: number, downhillSlope: THREE.Vector2) {
     if (this.storedVolume <= 0) return;
     this.deltas.fill(0);
     for (let z = 0; z < this.resolution; z += 1) {
       for (let x = 0; x < this.resolution; x += 1) {
         const index = this.index(x, z);
         if (x + 1 < this.resolution) {
-          this.transfer(index, this.index(x + 1, z), 1, 0, downhill, deltaTime);
+          this.transfer(index, this.index(x + 1, z), 1, 0, downhillSlope, deltaTime);
         }
         if (z + 1 < this.resolution) {
-          this.transfer(index, this.index(x, z + 1), 0, 1, downhill, deltaTime);
+          this.transfer(index, this.index(x, z + 1), 0, 1, downhillSlope, deltaTime);
         }
       }
     }
     for (let index = 0; index < this.cells.length; index += 1) {
       this.cells[index] = Math.max(0, this.cells[index] + this.deltas[index]);
+    }
+  }
+
+  relaxHydrostaticSurface(downhillSlope: THREE.Vector2, blend: number) {
+    if (this.storedVolume <= 0 || blend <= 0) return;
+    this.hydrostaticMarks.fill(0);
+    const interpolation = THREE.MathUtils.clamp(blend, 0, 1);
+    for (let seed = 0; seed < this.cells.length; seed += 1) {
+      if (this.hydrostaticMarks[seed] === 1 || this.cells[seed] / this.cellArea < this.wetDepth) {
+        continue;
+      }
+
+      this.connectedCells.length = 0;
+      let read = 0;
+      let write = 1;
+      this.queue[0] = seed;
+      this.hydrostaticMarks[seed] = 1;
+      while (read < write) {
+        const index = this.queue[read++];
+        this.connectedCells.push(index);
+        const x = index % this.resolution;
+        const z = Math.floor(index / this.resolution);
+        for (const [xOffset, zOffset] of NEIGHBORS) {
+          const neighborX = x + xOffset;
+          const neighborZ = z + zOffset;
+          if (!this.isCellInside(neighborX, neighborZ)) continue;
+          const neighbor = this.index(neighborX, neighborZ);
+          if (
+            this.hydrostaticMarks[neighbor] === 1 ||
+            this.cells[neighbor] / this.cellArea < this.wetDepth
+          ) {
+            continue;
+          }
+          this.hydrostaticMarks[neighbor] = 1;
+          this.queue[write++] = neighbor;
+        }
+      }
+      this.relaxConnectedComponent(downhillSlope, interpolation);
     }
   }
 
@@ -155,6 +196,28 @@ export class SurfaceLiquidGrid {
       }
     }
     return samples > 0 ? total / samples : 0;
+  }
+
+  getInterpolatedDepthAt(localX: number, localZ: number) {
+    const cellX = (localX + this.halfSize) / this.cellSize - 0.5;
+    const cellZ = (localZ + this.halfSize) / this.cellSize - 0.5;
+    const firstX = THREE.MathUtils.clamp(Math.floor(cellX), 0, this.resolution - 1);
+    const firstZ = THREE.MathUtils.clamp(Math.floor(cellZ), 0, this.resolution - 1);
+    const secondX = Math.min(firstX + 1, this.resolution - 1);
+    const secondZ = Math.min(firstZ + 1, this.resolution - 1);
+    const xBlend = THREE.MathUtils.clamp(cellX - Math.floor(cellX), 0, 1);
+    const zBlend = THREE.MathUtils.clamp(cellZ - Math.floor(cellZ), 0, 1);
+    const top = THREE.MathUtils.lerp(
+      this.cells[this.index(firstX, firstZ)] / this.cellArea,
+      this.cells[this.index(secondX, firstZ)] / this.cellArea,
+      xBlend,
+    );
+    const bottom = THREE.MathUtils.lerp(
+      this.cells[this.index(firstX, secondZ)] / this.cellArea,
+      this.cells[this.index(secondX, secondZ)] / this.cellArea,
+      xBlend,
+    );
+    return THREE.MathUtils.lerp(top, bottom, zBlend);
   }
 
   isWetCell(x: number, z: number) {
@@ -208,19 +271,35 @@ export class SurfaceLiquidGrid {
     return removed;
   }
 
-  findDeepestBoundary() {
-    let best: GridOutlet | undefined;
-    let bestDepth = 0;
-    for (let z = 0; z < this.resolution; z += 1) {
-      for (let x = 0; x < this.resolution; x += 1) {
-        if (!this.isBoundary(x, z)) continue;
+  findBoundaryOutlets() {
+    const last = this.resolution - 1;
+    const sides = [
+      { direction: new THREE.Vector3(-1, 0, 0), cells: (offset: number) => [0, offset] as const },
+      { direction: new THREE.Vector3(1, 0, 0), cells: (offset: number) => [last, offset] as const },
+      { direction: new THREE.Vector3(0, 0, -1), cells: (offset: number) => [offset, 0] as const },
+      { direction: new THREE.Vector3(0, 0, 1), cells: (offset: number) => [offset, last] as const },
+    ];
+    const outlets: Array<GridOutlet & { depth: number }> = [];
+    for (const side of sides) {
+      let deepest = 0;
+      let deepestX = 0;
+      let deepestZ = 0;
+      for (let offset = 0; offset < this.resolution; offset += 1) {
+        const [x, z] = side.cells(offset);
         const depth = this.cells[this.index(x, z)] / this.cellArea;
-        if (depth <= bestDepth) continue;
-        bestDepth = depth;
-        best = this.createOutlet(x, z, 0);
+        if (depth <= deepest) continue;
+        deepest = depth;
+        deepestX = x;
+        deepestZ = z;
       }
+      if (deepest < this.wetDepth) continue;
+      outlets.push({
+        ...this.createOutlet(deepestX, deepestZ, 0),
+        localDirection: side.direction,
+        depth: deepest,
+      });
     }
-    return best ? { ...best, depth: bestDepth } : undefined;
+    return outlets;
   }
 
   private transfer(
@@ -228,12 +307,12 @@ export class SurfaceLiquidGrid {
     secondIndex: number,
     xDirection: number,
     zDirection: number,
-    downhill: THREE.Vector2,
+    downhillSlope: THREE.Vector2,
     deltaTime: number,
   ) {
     const firstDepth = this.cells[firstIndex] / this.cellArea;
     const secondDepth = this.cells[secondIndex] / this.cellArea;
-    const slopeHead = (downhill.x * xDirection + downhill.y * zDirection) * this.cellSize * 0.055;
+    const slopeHead = (downhillSlope.x * xDirection + downhillSlope.y * zDirection) * this.cellSize;
     const difference = firstDepth - secondDepth + slopeHead;
     if (Math.abs(difference) < 0.0005) return;
     const sourceIndex = difference > 0 ? firstIndex : secondIndex;
@@ -245,6 +324,59 @@ export class SurfaceLiquidGrid {
     const transfer = Math.min(requested, available * 0.22);
     this.deltas[sourceIndex] -= transfer;
     this.deltas[targetIndex] += transfer;
+  }
+
+  private relaxConnectedComponent(downhillSlope: THREE.Vector2, blend: number) {
+    let componentVolume = 0;
+    let maximumOffset = Number.NEGATIVE_INFINITY;
+    let minimumOffset = Number.POSITIVE_INFINITY;
+    for (const index of this.connectedCells) {
+      componentVolume += this.cells[index];
+      const offset = this.getSlopeOffset(index, downhillSlope);
+      maximumOffset = Math.max(maximumOffset, offset);
+      minimumOffset = Math.min(minimumOffset, offset);
+    }
+
+    const targetDepthSum = componentVolume / this.cellArea;
+    let lowerLevel = -maximumOffset;
+    let upperLevel =
+      targetDepthSum + Math.max(Math.abs(minimumOffset), Math.abs(maximumOffset)) + 1;
+    for (let iteration = 0; iteration < 20; iteration += 1) {
+      const level = (lowerLevel + upperLevel) / 2;
+      let depthSum = 0;
+      for (const index of this.connectedCells) {
+        depthSum += Math.max(0, level + this.getSlopeOffset(index, downhillSlope));
+      }
+      if (depthSum < targetDepthSum) lowerLevel = level;
+      else upperLevel = level;
+    }
+
+    const waterLevel = (lowerLevel + upperLevel) / 2;
+    let relaxedVolume = 0;
+    let deepestIndex = this.connectedCells[0];
+    let deepestTarget = 0;
+    for (const index of this.connectedCells) {
+      const targetDepth = Math.max(0, waterLevel + this.getSlopeOffset(index, downhillSlope));
+      const targetVolume = targetDepth * this.cellArea;
+      this.cells[index] = THREE.MathUtils.lerp(this.cells[index], targetVolume, blend);
+      relaxedVolume += this.cells[index];
+      if (targetDepth <= deepestTarget) continue;
+      deepestTarget = targetDepth;
+      deepestIndex = index;
+    }
+    // Float32 寫回與二分近似的誤差集中補到最深格，維持連通水域體積守恆。
+    this.cells[deepestIndex] = Math.max(
+      0,
+      this.cells[deepestIndex] + componentVolume - relaxedVolume,
+    );
+  }
+
+  private getSlopeOffset(index: number, downhillSlope: THREE.Vector2) {
+    const x = index % this.resolution;
+    const z = Math.floor(index / this.resolution);
+    const localX = -this.halfSize + (x + 0.5) * this.cellSize;
+    const localZ = -this.halfSize + (z + 0.5) * this.cellSize;
+    return downhillSlope.x * localX + downhillSlope.y * localZ;
   }
 
   private getConnectedCells(startX: number, startZ: number) {

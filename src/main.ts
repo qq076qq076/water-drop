@@ -38,7 +38,7 @@ app.innerHTML = `
           <span id="spawnRateValue">7 個/秒</span>
         </label>
         <label>
-          平面傾角
+          場景傾角
           <input id="tilt" type="range" min="-25" max="25" value="5" step="1">
           <span id="tiltValue">5°</span>
         </label>
@@ -76,7 +76,7 @@ const balls = new BallManager(scene, world, environment);
 const liquidPools = new LiquidPoolManager(scene, environment);
 
 function applyTilt() {
-  environment.setPlaneTilt(THREE.MathUtils.degToRad(Number(tiltInput.value)));
+  environment.setTilt(THREE.MathUtils.degToRad(Number(tiltInput.value)));
 }
 
 function getSpawnPoint(event: PointerEvent) {
@@ -143,7 +143,6 @@ sceneModeSelect.addEventListener('change', () => {
   liquidPools.clear();
   environment.switchMode(sceneModeSelect.value as SceneMode);
   const isContainer = environment.mode === 'container';
-  tiltInput.disabled = isContainer;
   rain.setLabels(
     isContainer ? { start: '開始注水', stop: '停止注水' } : { start: '開始下雨', stop: '停止下雨' },
   );
@@ -174,7 +173,7 @@ function animate(now: number) {
   balls.removeFallenBalls();
   drops.syncVisuals();
   balls.syncVisuals();
-  stats.textContent = `場景：${environment.label} · 空中水滴：${drops.count} · 液體容積：${liquidPools.volume.toFixed(2)} · 球：${balls.count}${environment.mode === 'plane' ? ` · 平面傾角：${tiltInput.value}°` : ` · 球體排水上升：${liquidPools.displacementRise.toFixed(4)}`}`;
+  stats.textContent = `場景：${environment.label} · 空中水滴：${drops.count} · 液體容積：${liquidPools.volume.toFixed(2)} · 球：${balls.count} · 場景傾角：${tiltInput.value}°${environment.mode === 'container' ? ` · 球體排水上升：${liquidPools.displacementRise.toFixed(4)}` : ''}`;
   renderer.render(scene, camera);
 }
 

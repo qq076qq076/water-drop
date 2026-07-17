@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { EnvironmentManager } from './environment-manager';
 import type { LiquidPoolManager } from './liquid-pool-manager';
+import { WORLD_GRAVITY } from './physics';
 import type { DropSpawnOptions, WaterDrop } from './types';
 import { applyWaterDisplayColor } from './water-appearance';
 
@@ -17,7 +18,7 @@ export class DropManager {
   private readonly drops: WaterDrop[] = [];
   private readonly geometry = this.createGeometry();
   private readonly planeNormal = new THREE.Vector3();
-  private readonly gravity = new THREE.Vector3(0, -9.81, 0);
+  private readonly gravity = new THREE.Vector3(WORLD_GRAVITY.x, WORLD_GRAVITY.y, WORLD_GRAVITY.z);
   private colorfulWater = false;
 
   constructor(

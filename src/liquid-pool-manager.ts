@@ -1,6 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import type { EnvironmentManager } from './environment-manager';
+import { WORLD_GRAVITY } from './physics';
 import { SurfaceLiquidGrid, type GridOutlet } from './surface-liquid-grid';
 import type { DropSpawnOptions } from './types';
 import { applyWaterDisplayColor } from './water-appearance';
@@ -41,6 +42,7 @@ const SPHERE_VOLUME_FACTOR = (4 / 3) * Math.PI;
 const TARGET_EMISSION_RADIUS = 0.14;
 const MIN_EMISSION_RADIUS = 0.07;
 const GRID_RESOLUTION = 100;
+const PLANE_RENDER_RESOLUTION = 220;
 const PLANE_HALF_SIZE = 5;
 
 export class LiquidPoolManager {
@@ -54,6 +56,7 @@ export class LiquidPoolManager {
   private liquidColor = new THREE.Color(0.25, 0.65, 1);
   private colorfulWater = false;
   private displacementDepth = 0;
+  private physicalDisplacementDepth = 0;
   private impactSurgeDepth = 0;
   private mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhysicalMaterial> | undefined;
   private meshMode: 'plane' | 'container' | undefined;
@@ -99,6 +102,7 @@ export class LiquidPoolManager {
     this.currentBallSamples = balls;
     if (this.environment.mode !== 'container' || this.containerGrid.volume <= 0) {
       this.displacementDepth = 0;
+      this.physicalDisplacementDepth = 0;
       this.submergedBallIds.clear();
       return;
     }
@@ -121,6 +125,7 @@ export class LiquidPoolManager {
       }
       nextDepth = displacedVolume / this.environment.containerArea;
     }
+    this.physicalDisplacementDepth = nextDepth;
     this.displacementDepth = THREE.MathUtils.lerp(this.displacementDepth, nextDepth, 0.32);
     this.updateBallEntryRipples(balls);
   }
@@ -148,14 +153,22 @@ export class LiquidPoolManager {
 
   step(deltaTime: number) {
     const grid = this.activeGrid;
-    const localGravity = this.environment.worldDirectionToLocal(new THREE.Vector3(0, -9.81, 0));
-    const downhill = new THREE.Vector2(localGravity.x, localGravity.z);
-    grid.step(deltaTime, downhill);
+    const localGravity = this.environment.worldDirectionToLocal(
+      new THREE.Vector3(WORLD_GRAVITY.x, WORLD_GRAVITY.y, WORLD_GRAVITY.z),
+    );
+    const normalGravity = Math.max(0.001, Math.abs(localGravity.y));
+    const downhillSlope = new THREE.Vector2(
+      localGravity.x / normalGravity,
+      localGravity.z / normalGravity,
+    );
+    const tangentGravity = new THREE.Vector2(localGravity.x, localGravity.z);
+    grid.step(deltaTime, downhillSlope);
+    grid.relaxHydrostaticSurface(downhillSlope, 1 - Math.exp(-10 * deltaTime));
 
     if (this.environment.mode === 'container') {
       this.releaseContainerOverflow();
     } else {
-      for (const outlet of grid.releaseOpenBoundary(deltaTime, downhill)) {
+      for (const outlet of grid.releaseOpenBoundary(deltaTime, tangentGravity)) {
         this.queueGridOutlet(outlet, false);
       }
     }
@@ -203,6 +216,7 @@ export class LiquidPoolManager {
     this.currentSubmergedBallIds.clear();
     this.currentBallSamples = [];
     this.displacementDepth = 0;
+    this.physicalDisplacementDepth = 0;
     this.impactSurgeDepth = 0;
     if (this.mesh) {
       this.scene.remove(this.mesh);
@@ -239,25 +253,30 @@ export class LiquidPoolManager {
   private releaseContainerOverflow() {
     const grid = this.containerGrid;
     const maximumDepth = this.environment.containerWallHeight - this.environment.surfaceHeight;
-    const boundary = grid.findDeepestBoundary();
-    if (boundary) {
-      const surgeOverflowDepth = Math.max(
-        0,
-        boundary.depth + this.displacementDepth + this.impactSurgeDepth - maximumDepth,
-      );
-      const normalOverflowDepth = Math.max(
-        0,
-        boundary.depth + this.displacementDepth - maximumDepth,
-      );
-      const impactOnlyVolume = grid.removeProportionally(
-        Math.max(0, surgeOverflowDepth - normalOverflowDepth) * this.environment.containerArea,
-      );
-      if (impactOnlyVolume > 0) {
-        this.queueGridOutlet({ ...boundary, volume: impactOnlyVolume }, true);
+    const boundaryOutlets = grid.findBoundaryOutlets();
+    if (boundaryOutlets.length > 0) {
+      // 注水增加真實格網容積，球體則增加等效排水容積；兩者共用同一容量溢流公式。
+      const effectiveVolume =
+        grid.volume +
+        (this.physicalDisplacementDepth + this.impactSurgeDepth) * this.environment.containerArea;
+      const capacity = maximumDepth * this.environment.containerArea;
+      const overflowVolume = grid.removeProportionally(Math.max(0, effectiveVolume - capacity));
+      if (overflowVolume > 0) {
+        let remainingVolume = overflowVolume;
+        for (let index = 0; index < boundaryOutlets.length; index += 1) {
+          const outlet = boundaryOutlets[index];
+          const share =
+            index === boundaryOutlets.length - 1
+              ? remainingVolume
+              : overflowVolume / boundaryOutlets.length;
+          remainingVolume -= share;
+          this.queueGridOutlet({ ...outlet, volume: share }, true);
+        }
       }
     }
     this.impactSurgeDepth = 0;
-    for (const outlet of grid.releaseClosedBoundary(maximumDepth, this.displacementDepth)) {
+    // 尚未整平的局部水量仍可直接越過牆緣，但不再重複加入球體排水高度。
+    for (const outlet of grid.releaseClosedBoundary(maximumDepth)) {
       this.queueGridOutlet(outlet, true);
     }
   }
@@ -360,6 +379,7 @@ export class LiquidPoolManager {
 
   private syncMesh() {
     const grid = this.activeGrid;
+    const renderResolution = this.getRenderResolution();
     if (grid.volume <= 0) {
       if (this.mesh) this.mesh.visible = false;
       return;
@@ -370,7 +390,10 @@ export class LiquidPoolManager {
         this.mesh.geometry.dispose();
         this.mesh.material.dispose();
       }
-      this.mesh = new THREE.Mesh(this.createSurfaceGeometry(grid), this.createLiquidMaterial());
+      this.mesh = new THREE.Mesh(
+        this.createSurfaceGeometry(renderResolution),
+        this.createLiquidMaterial(),
+      );
       this.mesh.receiveShadow = true;
       this.mesh.frustumCulled = false;
       this.scene.add(this.mesh);
@@ -380,12 +403,13 @@ export class LiquidPoolManager {
     this.applyLiquidMaterialColor(this.mesh.material, this.liquidColor);
     const positions = this.mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
     const indices: number[] = [];
-    const rowSize = grid.resolution + 1;
-    for (let z = 0; z <= grid.resolution; z += 1) {
-      for (let x = 0; x <= grid.resolution; x += 1) {
-        const localX = -grid.halfSize + x * grid.cellSize;
-        const localZ = -grid.halfSize + z * grid.cellSize;
-        const baseDepth = grid.getVertexDepth(x, z);
+    const rowSize = renderResolution + 1;
+    const renderCellSize = grid.size / renderResolution;
+    for (let z = 0; z <= renderResolution; z += 1) {
+      for (let x = 0; x <= renderResolution; x += 1) {
+        const localX = -grid.halfSize + x * renderCellSize;
+        const localZ = -grid.halfSize + z * renderCellSize;
+        const baseDepth = grid.getInterpolatedDepthAt(localX, localZ);
         const displacement =
           this.environment.mode === 'container' && baseDepth > 0 ? this.displacementDepth : 0;
         const renderedDepth = Math.max(
@@ -400,9 +424,11 @@ export class LiquidPoolManager {
         );
       }
     }
-    for (let z = 0; z < grid.resolution; z += 1) {
-      for (let x = 0; x < grid.resolution; x += 1) {
-        if (!grid.isWetCell(x, z)) continue;
+    for (let z = 0; z < renderResolution; z += 1) {
+      for (let x = 0; x < renderResolution; x += 1) {
+        const localX = -grid.halfSize + (x + 0.5) * renderCellSize;
+        const localZ = -grid.halfSize + (z + 0.5) * renderCellSize;
+        if (grid.getInterpolatedDepthAt(localX, localZ) < grid.wetDepth * 0.35) continue;
         const topLeft = z * rowSize + x;
         const topRight = topLeft + 1;
         const bottomLeft = topLeft + rowSize;
@@ -418,13 +444,17 @@ export class LiquidPoolManager {
     this.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.environment.normal);
   }
 
-  private createSurfaceGeometry(grid: SurfaceLiquidGrid) {
+  private createSurfaceGeometry(renderResolution: number) {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute(
       'position',
-      new THREE.BufferAttribute(new Float32Array((grid.resolution + 1) ** 2 * 3), 3),
+      new THREE.BufferAttribute(new Float32Array((renderResolution + 1) ** 2 * 3), 3),
     );
     return geometry;
+  }
+
+  private getRenderResolution() {
+    return this.environment.mode === 'plane' ? PLANE_RENDER_RESOLUTION : GRID_RESOLUTION;
   }
 
   private queueGridOutlet(outlet: GridOutlet, isContainer: boolean) {

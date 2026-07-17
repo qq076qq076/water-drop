@@ -13,14 +13,14 @@ export class EnvironmentManager {
   private group = new THREE.Group();
   private body: RAPIER.RigidBody | undefined;
   private currentMode: SceneMode = 'plane';
-  private planeTilt = 0;
+  private tilt = 0;
 
   constructor(
     private readonly scene: THREE.Scene,
     private readonly world: RAPIER.World,
     initialTilt: number,
   ) {
-    this.planeTilt = initialTilt;
+    this.tilt = initialTilt;
     this.buildEnvironment();
   }
 
@@ -65,9 +65,9 @@ export class EnvironmentManager {
     this.buildEnvironment();
   }
 
-  setPlaneTilt(tilt: number) {
-    this.planeTilt = tilt;
-    if (this.currentMode !== 'plane' || !this.body) return;
+  setTilt(tilt: number) {
+    this.tilt = tilt;
+    if (!this.body) return;
     this.group.rotation.z = tilt;
     this.body.setRotation({ x: 0, y: 0, z: Math.sin(tilt / 2), w: Math.cos(tilt / 2) }, true);
   }
@@ -215,7 +215,7 @@ export class EnvironmentManager {
         RAPIER.ColliderDesc.cuboid(PLANE_HALF_SIZE, SURFACE_HEIGHT, PLANE_HALF_SIZE),
         this.body,
       );
-      this.setPlaneTilt(this.planeTilt);
+      this.setTilt(this.tilt);
       return;
     }
 
@@ -256,6 +256,7 @@ export class EnvironmentManager {
       ).setTranslation(0, CONTAINER_WALL_HEIGHT / 2, -(CONTAINER_HALF_SIZE + WALL_THICKNESS / 2)),
       this.body,
     );
+    this.setTilt(this.tilt);
   }
 
   private createPlaneVisual() {
